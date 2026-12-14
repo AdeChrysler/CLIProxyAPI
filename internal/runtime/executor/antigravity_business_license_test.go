@@ -199,7 +199,7 @@ func TestAntigravityBusinessLicenseUsesResourcePathAndOAuthToken(t *testing.T) {
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(rt))
 		exec := NewAntigravityExecutor(cfg)
 		auth := newAntigravityBusinessLicenseTestAuth("license-quota", "eu")
-		if _, _, _, errFetch := exec.fetchAntigravityAICodeQuotaStatus(ctx, auth, cliproxyauth.AntigravityModelSelection{}, false); errFetch != nil {
+		if _, _, _, _, errFetch := exec.fetchAntigravityAICodeQuotaStatus(ctx, auth, cliproxyauth.AntigravityModelSelection{}, false); errFetch != nil {
 			t.Fatalf("fetchAntigravityAICodeQuotaStatus error: %v", errFetch)
 		}
 		if quotaCalls.Load() != 1 {

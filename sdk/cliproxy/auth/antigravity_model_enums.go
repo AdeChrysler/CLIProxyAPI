@@ -908,7 +908,7 @@ func AntigravityAuthGrantFingerprint(auth *Auth) string {
 	return AntigravityCredentialGrantFingerprint(AntigravityRefreshGrant(auth), AntigravityAccessToken(auth))
 }
 
-func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
+func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config, auth *Auth) string {
 	if envVal := strings.TrimSpace(os.Getenv("USE_AICODE")); envVal != "" {
 		if b, errParse := strconv.ParseBool(envVal); errParse == nil {
 			if b {
@@ -916,6 +916,9 @@ func resolveAntigravityAICodeModeForSnapshot(cfg *config.Config) string {
 			}
 			return config.AntigravityAICodeEndpointModeV1Internal
 		}
+	}
+	if AntigravityCredentialForcesV1Alpha(auth) {
+		return config.AntigravityAICodeEndpointModeV1Alpha
 	}
 	if cfg != nil {
 		if norm, ok := config.NormalizeAntigravityAICodeEndpointMode(cfg.Antigravity.AICodeEndpointMode); ok {
@@ -951,6 +954,15 @@ func ResolveAntigravityAICodeQuotaProject(auth *Auth) string {
 		}
 	}
 	return ""
+}
+
+// AntigravityCredentialForcesV1Alpha reports whether auth names a Gemini
+// Enterprise license location (aicode_location). Such a credential is only
+// served by the Business AICode v1alpha endpoint, so it uses v1alpha routing
+// regardless of the service-wide aicode-endpoint-mode; every other credential
+// keeps the service-wide mode. An explicit USE_AICODE env still wins.
+func AntigravityCredentialForcesV1Alpha(auth *Auth) bool {
+	return ResolveAntigravityAICodeLocation(auth) != ""
 }
 
 // ResolveAntigravityAICodeLocation resolves the Gemini Enterprise license
@@ -1057,7 +1069,7 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 	} else {
 		ua = misc.AntigravityRequestUserAgent(ua)
 	}
-	mode := resolveAntigravityAICodeModeForSnapshot(cfg)
+	mode := resolveAntigravityAICodeModeForSnapshot(cfg, auth)
 	if mode != config.AntigravityAICodeEndpointModeV1Internal {
 		base, explicit := resolveAntigravityExplicitAICodeBaseURL(auth)
 		if base == "" {
@@ -1073,7 +1085,7 @@ func antigravityPersistedCatalogRoute(auth *Auth, cfg *config.Config) (route, en
 // an Antigravity catalog snapshot from the effective AICode endpoint mode, explicit
 // AICode base URL override (if any), and normalized quota project.
 func AntigravitySnapshotRouteFingerprint(auth *Auth, cfg *config.Config) string {
-	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(cfg))
+	return AntigravitySnapshotRouteFingerprintForMode(auth, resolveAntigravityAICodeModeForSnapshot(cfg, auth))
 }
 
 // AntigravitySnapshotRouteFingerprintForMode computes the canonical route fingerprint
