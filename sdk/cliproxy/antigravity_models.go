@@ -1006,7 +1006,13 @@ func antigravityCatalogScopeDenied(auth *coreauth.Auth, mode string) bool {
 	}
 	value, exists := auth.Metadata["aicode_scope_granted"]
 	granted, _ := value.(bool)
-	return exists && !granted
+	if !exists || granted {
+		return false
+	}
+	// A Gemini Enterprise license is called with the credential's own OAuth
+	// token, so it does not need the downscoped AICode scope.
+	baseURL, _ := resolveAntigravityAICodeProbeBaseURL(auth)
+	return helps.AntigravityBusinessAICodeLocation(auth, baseURL) == ""
 }
 
 func (s *Service) cachedAntigravityHintsForKey(auth *coreauth.Auth, endpoint, routeFingerprint, key, aicodeMode string) antigravityModelCapabilityHints {
@@ -2311,7 +2317,10 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if helps.HasAntigravityAICodeBareDenial(credKey, antigravityNowFunc()) {
 		return nil, nil, "", antigravityAICodeProbeBackendPermissionDenied, antigravityAICodeLicenseNotAttempted
 	}
-	if now := antigravityNowFunc(); isAntigravityAICodeScopeCooldown(credKey, now) {
+	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
+	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
+	licenseLocation := helps.AntigravityBusinessAICodeLocation(auth, baseURL)
+	if now := antigravityNowFunc(); licenseLocation == "" && isAntigravityAICodeScopeCooldown(credKey, now) {
 		s.warnAntigravitySignOutMissingAICodeScope(ctx, auth, cfg, mode, credKey, nil, now)
 		return nil, nil, "", antigravityAICodeProbeScopeCooldown, antigravityAICodeLicenseNotAttempted
 	}
@@ -2320,7 +2329,16 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 	if cfg != nil && cfg.Antigravity.UserAgentPlatform != "" {
 		tokenUA = userAgent
 	}
-	aicodeToken, tokStatus, errTok := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+	var (
+		aicodeToken string
+		tokStatus   = sdkauth.AntigravityProbeStatusSuccess
+		errTok      error
+	)
+	if licenseLocation != "" {
+		aicodeToken, _ = auth.Metadata["access_token"].(string)
+	} else {
+		aicodeToken, tokStatus, errTok = acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
+	}
 	if errTok != nil || tokStatus != sdkauth.AntigravityProbeStatusSuccess || aicodeToken == "" {
 		switch tokStatus {
 		case sdkauth.AntigravityProbeStatusScopeInsufficient:
@@ -2335,9 +2353,6 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 	}
 
-	baseURL, hasExplicitBaseURL := resolveAntigravityAICodeProbeBaseURL(auth)
-	quotaProject := resolveAntigravityAICodeProbeQuotaProject(auth)
-
 	probeReq := sdkauth.AICodeProbeRequest{
 		HTTPClient:   s.antigravitySharedProbeClient(ctx, cfg, auth),
 		BaseURL:      baseURL,
@@ -2346,6 +2361,8 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		QuotaProject: quotaProject,
 		UserAgent:    userAgent,
 		AuthMode:     helps.AntigravityAuthMode(auth),
+		Location:     licenseLocation,
+		UserTier:     helps.AntigravityAICodeUserTier(auth),
 	}
 	classifyConfigFailure := func(stage string, cfgStatus sdkauth.AntigravityProbeStatus, errCfg error, flags map[string]bool) antigravityAICodeProbeOutcome {
 		switch cfgStatus {
@@ -2384,6 +2401,11 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 			return false, antigravityAICodeProbeSkipped
 		}
 		retried401 = true
+		if licenseLocation != "" {
+			// The credential's own OAuth token is renewed by its refresh, not here;
+			// the caller treats this as a broad-bearer 401.
+			return false, antigravityAICodeProbeAuthError
+		}
 		evictAntigravityAICodeTokenIfMatch(credKey, failedToken)
 		freshToken, freshStatus, errFresh := acquireAntigravityAICodeAccessToken(ctx, credKey, refreshToken, proxyURL, tokenUA)
 		if errFresh != nil || freshStatus != sdkauth.AntigravityProbeStatusSuccess || freshToken == "" {
@@ -2405,6 +2427,18 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		}
 		probeReq.AccessToken = freshToken
 		return true, antigravityAICodeProbeSkipped
+	}
+
+	var licensesResp *sdkauth.AICodeLicensesResponse
+	licenseOutcome := antigravityAICodeLicenseNotAttempted
+	if licenseLocation != "" && probeReq.UserTier == "" {
+		// A license's config is addressed by its tier, so discover the tier first.
+		licResp, licStatus, errLic := sdkauth.FetchAICodeLicenses(ctx, probeReq)
+		if errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil {
+			return nil, nil, "", classifyConfigFailure("fetchLicenses", licStatus, errLic, nil), antigravityAICodeLicenseTransientError
+		}
+		probeReq.UserTier = licResp.PrimaryUserTier()
+		licensesResp, licenseOutcome = licResp, antigravityAICodeLicenseSuccess
 	}
 
 	cfgResp, cfgStatus, errCfg := sdkauth.FetchAICodeConfig(ctx, probeReq)
@@ -2467,10 +2501,8 @@ func (s *Service) probeAntigravityAICodeControlPlane(ctx context.Context, auth *
 		return nil, nil, "", antigravityAICodeProbeCatalogInvalid, antigravityAICodeLicenseNotAttempted
 	}
 
-	var licensesResp *sdkauth.AICodeLicensesResponse
-	licenseOutcome := antigravityAICodeLicenseNotAttempted
 	fetchLicensesFlag, _ := cfgResp.BoolFlag(antigravityAICodeFlagUseFetchLicenses)
-	if mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || (fetchLicensesFlag && antigravityAutoSelectsAICode(cfgResp)) {
+	if licensesResp == nil && (mode == internalconfig.AntigravityAICodeEndpointModeV1Alpha || (fetchLicensesFlag && antigravityAutoSelectsAICode(cfgResp))) {
 		licResp, licStatus, errLic := sdkauth.FetchAICodeLicenses(ctx, probeReq)
 		if (errLic != nil || licStatus != sdkauth.AntigravityProbeStatusSuccess || licResp == nil) &&
 			licStatus == sdkauth.AntigravityProbeStatusUnauthorized {
@@ -2609,6 +2641,12 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 	}
 
 	cfgResp, licensesResp, resolvedAICodeEndpoint, aicodeOutcome, licenseOutcome := s.probeAntigravityAICodeControlPlane(ctx, auth, cfg, aicodeMode, proxyURL, userAgent)
+	if aicodeOutcome == antigravityAICodeProbeAuthError && helps.AntigravityBusinessAICodeLocation(auth, aicodeTargetBaseURL) != "" {
+		// A license is called with the credential's own OAuth token, so its 401
+		// is a broad-bearer failure: keep the catalog, back off this token only
+		// and let a refreshed token retry at once.
+		return antigravityModelCapabilityProbeResult{status: antigravityProbeStatusAuthError, broadBearerAuthError: true}
+	}
 	antigravityCapabilityMu.RLock()
 	previouslyDenied := antigravityCapabilityCache[cacheKey].hints.strictAICodeDenial
 	antigravityCapabilityMu.RUnlock()
